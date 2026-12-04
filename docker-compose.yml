@@ -20,6 +20,10 @@ services:
       TRIAL_TIMEOUT_SECONDS: "20"
       RESTART_DELAY_SECONDS: "1"
       FAIL_THRESHOLD: "3"
+      # 演练（drill）参数
+      DRILL_TTL_DEFAULT_SECONDS: "15"
+      DRILL_TTL_MAX_SECONDS: "30"
+      DEP_PROBE_TIMEOUT_SECONDS: "45"
     volumes:
       - ./logs:/app/logs
     depends_on:

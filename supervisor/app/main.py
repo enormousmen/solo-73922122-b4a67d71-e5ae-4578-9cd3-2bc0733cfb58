@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .supervisor import DEPENDENCY_URL, Supervisor
 
@@ -36,6 +36,20 @@ class ReadyReport(BaseModel):
     token: str
 
 
+class DrillStartBody(BaseModel):
+    service: str = Field(..., description="目标组内进程名，见 /status 的 services")
+    ttl_seconds: float | None = Field(
+        None, gt=0, description="扣住时限；缺省用 DRILL_TTL_DEFAULT_SECONDS"
+    )
+
+
+class DrillReleaseBody(BaseModel):
+    mode: str = Field(
+        "health", pattern="^(health|503)$",
+        description="health=按依赖当时健康状态放行；503=本次探活只收到 503",
+    )
+
+
 @app.get("/")
 async def index():
     return {
@@ -48,6 +62,10 @@ async def index():
             "POST /dependency/fail",
             "POST /dependency/recover",
             "POST /internal/ready         (子进程就绪回调)",
+            "POST /drills                 (演练：定向扣住下一次探活)",
+            "GET  /drills                 (演练轮次列表)",
+            "GET  /drills/{round_id}      (按轮次查询进度与结果)",
+            "POST /drills/{round_id}/release (放行：mode=health|503)",
         ],
     }
 
@@ -100,6 +118,50 @@ async def dependency_fail():
 @app.post("/dependency/recover")
 async def dependency_recover():
     return await _dependency_admin("recover")
+
+
+@app.get("/dependency/state")
+async def dependency_state():
+    """依赖服务当前健康开关（/status 内也含一次实时探测结果）。"""
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            r = await client.get(f"{DEPENDENCY_URL}/state")
+            return r.json()
+    except Exception as exc:
+        raise HTTPException(502, f"dependency unreachable: {exc}")
+
+
+# ---------------- 演练 API：定向扣住单个实例的下一次探活 ----------------
+
+@app.post("/drills", status_code=201)
+async def drill_start(body: DrillStartBody):
+    ttl = body.ttl_seconds
+    if ttl is None:
+        ttl = sup.drill_ttl_default
+    if ttl > sup.drill_ttl_max:
+        raise HTTPException(
+            400,
+            f"ttl_seconds={ttl} 超过上限 {sup.drill_ttl_max}s"
+        )
+    code, payload = await sup.drills.start(body.service, ttl)
+    return JSONResponse(payload, status_code=code)
+
+
+@app.get("/drills")
+async def drill_list():
+    return await sup.drills.list_rounds()
+
+
+@app.get("/drills/{round_id}")
+async def drill_status(round_id: str):
+    code, payload = await sup.drills.snapshot(round_id)
+    return JSONResponse(payload, status_code=code)
+
+
+@app.post("/drills/{round_id}/release")
+async def drill_release(round_id: str, body: DrillReleaseBody):
+    code, payload = await sup.drills.release(round_id, body.mode)
+    return JSONResponse(payload, status_code=code)
 
 
 @app.post("/admin/shutdown")

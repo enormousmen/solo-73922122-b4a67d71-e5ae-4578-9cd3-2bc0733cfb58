@@ -5,6 +5,7 @@ COPY dependency/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY dependency/app.py ./app.py
+COPY dependency/drill.py ./drill.py
 
 ENV PYTHONUNBUFFERED=1
 EXPOSE 9000

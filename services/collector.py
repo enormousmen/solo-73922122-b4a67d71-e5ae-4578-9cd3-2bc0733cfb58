@@ -7,13 +7,23 @@
 
 停止/崩溃采用双通道：监管器先发 SIGTERM/SIGKILL；在信号受限的环境中，
 子进程轮询控制文件自行退出（stop -> exit 0，die -> exit 1 模拟崩溃）。
+探活请求在 socket 等待期间也会每 0.25s 检查一次控制文件，因此探活被演练
+"扣住"期间，stop/die 指令仍然即时生效，不必等探活超时。
+
+每次 /health 探活都携带实例标识头（服务名 + 本次启动的就绪令牌 + 探活
+序号），供依赖侧的演练功能定向扣住"下一次真实探活"。
+
 仅用标准库，便于在任意 Python 环境运行。
 """
+import http.client
 import json
 import os
+import selectors
+import socket
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NAME = os.environ.get("SERVICE_NAME", "collector")
@@ -26,6 +36,9 @@ INIT_DELAY = float(os.environ.get("INIT_DELAY_SECONDS", "1.5"))
 CHECK_TRIES = int(os.environ.get("DEP_CHECK_TRIES", "4"))
 CHECK_INTERVAL = float(os.environ.get("DEP_CHECK_INTERVAL_SECONDS", "1.0"))
 RECHECK = float(os.environ.get("DEP_RECHECK_SECONDS", "2.0"))
+# 探活超时：演练扣住时请求会挂起，需要覆盖演练 TTL 上限，由监管器按
+# DRILL_TTL_MAX_SECONDS + 余量下发，默认 45s。
+PROBE_TIMEOUT = float(os.environ.get("DEP_PROBE_TIMEOUT_SECONDS", "45"))
 
 
 def log(msg: str) -> None:
@@ -58,14 +71,67 @@ def sleep_interruptible(seconds: float) -> None:
         time.sleep(min(0.25, remain))
 
 
-def dep_healthy() -> bool:
+def dep_probe(seq: int) -> int | None:
+    """对依赖做一次真实探活，返回 HTTP 状态码；网络错误返回 None。
+
+    使用底层 socket + select 轮询，等待期间每 0.25s 检查控制文件，
+    保证探活被演练扣住（服务端挂起响应）时 stop/die 仍然即时生效。
+    请求头携带实例标识，供依赖侧演练功能识别目标实例。
+    """
+    parts = urllib.parse.urlsplit(DEP + "/health")
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
+                    timeout=PROBE_TIMEOUT)
+    try:
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        conn.putrequest("GET", path)
+        # 注意：putrequest 已自动补 Host 头，切勿再手动添加（重复 Host 会被
+        # 严格的服务端判为非法请求）。
+        conn.putheader("X-Drill-Service", NAME)
+        conn.putheader("X-Drill-Token", TOKEN)
+        conn.putheader("X-Drill-Seq", str(seq))
+        conn.endheaders()
+
+        # 等响应头（可被控制文件打断）
+        sel = selectors.DefaultSelector()
+        try:
+            sock: socket.socket = conn.sock
+            sel.register(sock, selectors.EVENT_READ)
+            deadline = time.monotonic() + PROBE_TIMEOUT
+            while True:
+                check_control()
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    raise TimeoutError("probe timeout")
+                if sel.select(timeout=min(0.25, remain)):
+                    break
+        finally:
+            sel.close()
+
+        resp = conn.getresponse()
+        resp.read()  # 读完 body，释放连接
+        return resp.status
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"probe #{seq} transport error: {type(exc).__name__}: {exc}")
+        return None
+    finally:
+        conn.close()
+
+
+def dep_healthy(seq: int) -> bool:
     if not USE_DEP:
         return True
-    try:
-        with urllib.request.urlopen(DEP + "/health", timeout=2) as r:
-            return r.status == 200
-    except Exception:
+    status = dep_probe(seq)
+    if status is None:
         return False
+    if status == 200:
+        return True
+    log(f"probe #{seq} -> HTTP {status}")
+    return False
 
 
 def report_ready():
@@ -84,12 +150,14 @@ def report_ready():
 
 
 def main() -> None:
-    log(f"starting (init {INIT_DELAY}s, shared_dep={USE_DEP})")
+    log(f"starting (init {INIT_DELAY}s, shared_dep={USE_DEP}, probe_timeout={PROBE_TIMEOUT}s)")
     sleep_interruptible(INIT_DELAY)
 
+    seq = 0
     for i in range(CHECK_TRIES):
         check_control()
-        if dep_healthy():
+        seq += 1
+        if dep_healthy(seq):
             break
         log(f"dependency not ready (attempt {i + 1}/{CHECK_TRIES})")
         sleep_interruptible(CHECK_INTERVAL)
@@ -102,8 +170,10 @@ def main() -> None:
 
     while True:
         sleep_interruptible(RECHECK)
-        if not dep_healthy():
-            log("dependency lost at runtime -> exit")
+        check_control()
+        seq += 1
+        if not dep_healthy(seq):
+            log(f"dependency lost at runtime (probe #{seq}) -> exit")
             sys.exit(1)
 
 

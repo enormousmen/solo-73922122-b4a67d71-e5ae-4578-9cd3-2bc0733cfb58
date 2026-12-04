@@ -27,6 +27,13 @@ RESTART_DELAY = float(os.getenv("RESTART_DELAY_SECONDS", "1"))
 TRIAL_TIMEOUT = float(os.getenv("TRIAL_TIMEOUT_SECONDS", "20"))
 FAIL_THRESHOLD = int(os.getenv("FAIL_THRESHOLD", "3"))
 STOP_GRACE = float(os.getenv("STOP_GRACE_SECONDS", "3"))
+# 演练参数：默认时限 / 时限上限；采集进程探活超时按"上限 + 余量"下发，
+# 保证被扣住的探活在 TTL 内不会先因客户端超时而失败。
+DRILL_TTL_DEFAULT = float(os.getenv("DRILL_TTL_DEFAULT_SECONDS", "15"))
+DRILL_TTL_MAX = float(os.getenv("DRILL_TTL_MAX_SECONDS", "30"))
+PROBE_TIMEOUT = float(
+    os.getenv("DEP_PROBE_TIMEOUT_SECONDS", str(DRILL_TTL_MAX + 15))
+)
 
 DEPENDENCY_URL = os.getenv("DEPENDENCY_URL", "http://127.0.0.1:9000").rstrip("/")
 SUPERVISOR_SELF_URL = os.getenv("SUPERVISOR_SELF_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -83,6 +90,12 @@ class Supervisor:
         self.lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._stopping = False
+        # 演练编排（避免循环导入，在 start() 中构造）
+        from .drill import DrillCoordinator
+        self.drills = DrillCoordinator(self, DEPENDENCY_URL)
+        self.probe_timeout_seconds = PROBE_TIMEOUT
+        self.drill_ttl_default = DRILL_TTL_DEFAULT
+        self.drill_ttl_max = DRILL_TTL_MAX
 
     # ---------- 生命周期 ----------
     def start(self) -> None:
@@ -95,6 +108,10 @@ class Supervisor:
         self._stopping = True
         if self._task:
             self._task.cancel()
+        try:
+            await self.drills.shutdown()
+        except Exception:
+            log.exception("drill shutdown error")
         async with self.lock:
             for svc in self.services.values():
                 await self._stop_svc(svc, "shutdown")
@@ -104,6 +121,9 @@ class Supervisor:
             try:
                 async with self.lock:
                     await self._reconcile()
+                    self.drills.reconcile_note()
+                # 锁外执行演练的依赖侧调用（abort 等），避免持锁做网络 IO
+                await self.drills.drain_pending()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -240,6 +260,8 @@ class Supervisor:
             "DEPENDENCY_URL": DEPENDENCY_URL,
             "CONTROL_DIR": CONTROL_DIR,
             "USE_SHARED_DEP": "1" if svc.group == GROUP_SHARED else "0",
+            # 演练 TTL 上限 + 余量，保证扣住期间探活不会先在客户端超时
+            "DEP_PROBE_TIMEOUT_SECONDS": str(PROBE_TIMEOUT),
         })
         lf = open(os.path.join(LOG_DIR, f"{svc.name}.log"), "ab", buffering=0)
         try:
@@ -395,6 +417,18 @@ class Supervisor:
                 # 演示/测试用途（验证迟到就绪），生产环境不应暴露令牌
                 "token": svc.token,
             }
+        drill_active = self.drills.active
+        drill_summary = None
+        if drill_active is not None and drill_active.status in ("armed", "held"):
+            drill_summary = {
+                "round_id": drill_active.round_id,
+                "status": drill_active.status,
+                "target_service": drill_active.target_service,
+                "target_token": drill_active.target_token,
+                "remaining_seconds": round(
+                    max(0.0, drill_active.deadline_mono - now_m), 2
+                ),
+            }
         return {
             "now": time.time(),
             "params": {
@@ -402,6 +436,9 @@ class Supervisor:
                 "trial_timeout_seconds": TRIAL_TIMEOUT,
                 "restart_delay_seconds": RESTART_DELAY,
                 "fail_threshold": FAIL_THRESHOLD,
+                "drill_ttl_default_seconds": DRILL_TTL_DEFAULT,
+                "drill_ttl_max_seconds": DRILL_TTL_MAX,
+                "probe_timeout_seconds": PROBE_TIMEOUT,
             },
             "group": {
                 "name": GROUP_SHARED,
@@ -429,5 +466,6 @@ class Supervisor:
                 },
                 "note": g.note,
             },
+            "drill": drill_summary,
             "services": svcs,
         }
